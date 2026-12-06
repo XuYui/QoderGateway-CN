@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -12,6 +13,7 @@ from . import encoding
 from .auth import SessionContext, bearer_headers
 from .env import httpx_client_kwargs
 from .models import ModelCatalog
+from .usage import record_usage
 
 
 QODER_CHAT_URL = "https://gateway.qoder.com.cn/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
@@ -280,47 +282,183 @@ def build_qoder_body(req: dict[str, Any], sess: SessionContext, catalog: ModelCa
     return body, response_model, routing_key, tools_enabled
 
 
+# 上游可能用的思考过程字段名，按优先级
+REASONING_KEYS = ("reasoning_content", "reasoning", "thinking", "thinking_content", "cot")
+USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
 @dataclass
 class BridgeDelta:
     role: str = ""
     content: str = ""
+    reasoning: str = ""
     tool_calls: list[dict[str, Any]] | None = None
+    usage: dict[str, Any] | None = None
 
     @property
     def is_empty(self) -> bool:
-        return not self.role and not self.content and not self.tool_calls
+        return not any((self.role, self.content, self.reasoning, self.tool_calls, self.usage))
+
+
+def _as_reasoning(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in ("content", "text", "reasoning_content"):
+            if isinstance(value.get(key), str):
+                return value[key]
+    return ""
+
+
+def _delta_reasoning(delta: dict[str, Any]) -> str:
+    for key in REASONING_KEYS:
+        text = _as_reasoning(delta.get(key))
+        if text:
+            return text
+    return ""
+
+
+def _normalize_usage(raw: dict[str, Any]) -> dict[str, Any] | None:
+    usage = {k: raw[k] for k in USAGE_KEYS if isinstance(raw.get(k), int)}
+    if not usage:
+        return None
+    usage.setdefault("completion_tokens", 0)
+    usage.setdefault("prompt_tokens", 0)
+    usage.setdefault("total_tokens", usage["prompt_tokens"] + usage["completion_tokens"])
+    for extra in ("completion_tokens_details", "prompt_tokens_details"):
+        if isinstance(raw.get(extra), dict):
+            usage[extra] = raw[extra]
+    return usage
+
+
+def find_usage(obj: Any, depth: int = 0) -> dict[str, Any] | None:
+    """在上游任意形状的帧里递归找 usage（兼容 raw_usage / response_meta / body 字符串）。"""
+    if depth > 8 or obj is None:
+        return None
+    if isinstance(obj, str):
+        text = obj.strip()
+        if len(text) > 1 and text[0] in "{[":
+            try:
+                return find_usage(json.loads(text), depth + 1)
+            except json.JSONDecodeError:
+                return None
+        return None
+    if isinstance(obj, list):
+        found = None
+        for item in obj:
+            found = find_usage(item, depth + 1) or found
+        return found
+    if not isinstance(obj, dict):
+        return None
+    usage = _normalize_usage(obj)
+    # 全 0 的 usage 是模板回显，忽略
+    if usage and (usage["prompt_tokens"] or usage["completion_tokens"]):
+        return usage
+    for value in obj.values():
+        found = find_usage(value, depth + 1)
+        if found:
+            return found
+    return None
+
+
+def _deep_reasoning(obj: Any, depth: int = 0) -> str:
+    """兜底：老协议可能把思考放在 choices 之外的字段里。只在浅层找字符串。"""
+    if depth > 3 or obj is None:
+        return ""
+    if isinstance(obj, dict):
+        for key in REASONING_KEYS:
+            value = obj.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+            if isinstance(value, dict):
+                text = _as_reasoning(value)
+                if text.strip():
+                    return text
+        for value in obj.values():
+            text = _deep_reasoning(value, depth + 1)
+            if text:
+                return text
+    elif isinstance(obj, list):
+        for item in obj:
+            text = _deep_reasoning(item, depth + 1)
+            if text:
+                return text
+    return ""
 
 
 def extract_delta(data_line: str) -> BridgeDelta:
+    """解析一行 SSE。兼容顶层 OpenAI chunk 与老版 {"body": "<json>"} 包装。"""
     try:
         obj = json.loads(data_line)
-        if not isinstance(obj, dict):
-            return BridgeDelta()
-        # 新版：标准 OpenAI chunk（choices 直接在顶层）
-        if "choices" in obj:
-            for choice in obj.get("choices", []):
-                delta = choice.get("delta", {}) if isinstance(choice, dict) else {}
-                role = delta.get("role") or ""
-                content = delta.get("content") or ""
-                tool_calls = delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else None
-                if role or content or tool_calls:
-                    return BridgeDelta(role, content, tool_calls)
-            return BridgeDelta()
-        # 老版：wrapper 内嵌 body 字符串
-        inner = obj.get("body") or ""
-        if not inner:
-            return BridgeDelta()
-        inner_json = json.loads(inner)
-        for choice in inner_json.get("choices", []):
-            delta = choice.get("delta", {})
-            role = delta.get("role") or ""
-            content = delta.get("content") or ""
-            tool_calls = delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else None
-            if role or content or tool_calls:
-                return BridgeDelta(role, content, tool_calls)
     except (TypeError, json.JSONDecodeError):
         return BridgeDelta()
-    return BridgeDelta()
+    if not isinstance(obj, dict):
+        return BridgeDelta()
+
+    role = ""
+    content = ""
+    reasoning = ""
+    tool_calls: list[dict[str, Any]] | None = None
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(obj.get("choices"), list):
+        candidates.append(obj)
+    if isinstance(obj.get("body"), str) and obj["body"].strip().startswith("{"):
+        try:
+            inner = json.loads(obj["body"])
+            if isinstance(inner, dict):
+                candidates.append(inner)
+        except json.JSONDecodeError:
+            pass
+
+    for payload in candidates:
+        for choice in payload.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            raw_delta = choice.get("delta")
+            if not isinstance(raw_delta, dict):
+                continue
+            if raw_delta.get("role"):
+                role = raw_delta["role"]
+            if isinstance(raw_delta.get("content"), str):
+                content += raw_delta["content"]
+            reasoning += _delta_reasoning(raw_delta)
+            if isinstance(raw_delta.get("tool_calls"), list) and raw_delta["tool_calls"]:
+                tool_calls = raw_delta["tool_calls"]
+
+    return BridgeDelta(role, content, reasoning or _deep_reasoning(obj), tool_calls, find_usage(obj))
+
+
+def estimate_tokens(text: str) -> int:
+    """粗略估算 token：中文按 1 字 1 token，其它按 4 字符 1 token。"""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    rest = len(text) - cjk
+    return max(cjk + (rest + 3) // 4, 1)
+
+
+def estimate_usage(req: dict[str, Any], completion_text: str, reasoning_text: str = "") -> dict[str, Any]:
+    """上游没给 usage 时的兜底估算。"""
+    messages = req.get("messages") if isinstance(req.get("messages"), list) else []
+    prompt_text = ""
+    for message in messages:
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str):
+                prompt_text += content
+            elif isinstance(content, list):
+                prompt_text += "".join(
+                    part.get("text", "") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+    prompt_tokens = estimate_tokens(prompt_text)
+    completion_tokens = estimate_tokens(completion_text) + estimate_tokens(reasoning_text)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "estimated": True,
+    }
 
 
 def make_chunk(chunk_id: str, created: int, model: str, delta: dict[str, Any] | None = None, finish_reason: str | None = None) -> dict[str, Any]:
@@ -396,6 +534,9 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
     pending = ""
     streaming_text = False
     pending_role = "assistant"
+    usage: dict[str, Any] | None = None
+    completion_parts: list[str] = []
+    reasoning_parts: list[str] = []
 
     def event(payload: dict[str, Any]) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -408,6 +549,15 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
             continue
         if delta.role:
             pending_role = delta.role
+        if delta.usage:
+            usage = delta.usage
+        if delta.reasoning:
+            reasoning_parts.append(delta.reasoning)
+            out_delta = {"reasoning_content": delta.reasoning}
+            if not emitted:
+                out_delta["role"] = pending_role
+            emitted = True
+            yield event(make_chunk(chunk_id, created, model, out_delta))
         if delta.tool_calls:
             pending = "" if tools_enabled and pending.lstrip().startswith("Tool calls:") else pending
             indexed = []
@@ -425,6 +575,7 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
         if not delta.content:
             continue
         if not tools_enabled or streaming_text:
+            completion_parts.append(delta.content)
             out_delta = {"content": delta.content}
             if not emitted:
                 out_delta["role"] = pending_role
@@ -437,6 +588,7 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
         if "Tool calls:".startswith(candidate) or candidate.startswith("Tool calls:"):
             continue
         streaming_text = True
+        completion_parts.append(pending)
         out_delta = {"content": pending}
         if not emitted:
             out_delta["role"] = pending_role
@@ -454,10 +606,24 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
         tool_calls.append(indexed)
         yield event(make_chunk(chunk_id, created, model, {"tool_calls": indexed, "role": pending_role} if not emitted else {"tool_calls": indexed}))
     elif pending:
+        completion_parts.append(pending)
         yield event(make_chunk(chunk_id, created, model, {"content": pending, "role": pending_role} if not emitted else {"content": pending}))
 
     finish_reason = "tool_calls" if tool_calls.calls else "stop"
     yield event(make_chunk(chunk_id, created, model, {}, finish_reason))
+
+    final_usage = usage or estimate_usage(req, "".join(completion_parts), "".join(reasoning_parts))
+    record_usage(model, getattr(getattr(sess, "identity", None), "uid", None), final_usage)
+    stream_options = req.get("stream_options") if isinstance(req.get("stream_options"), dict) else {}
+    if final_usage and (stream_options.get("include_usage") or os.getenv("QODER_ALWAYS_USAGE") == "1"):
+        yield event({
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": final_usage,
+        })
     yield "data: [DONE]\n\n"
 
 
@@ -467,15 +633,22 @@ async def complete_openai_response(req: dict[str, Any], sess: SessionContext, ca
     created = int(time.time())
     full = []
     tool_calls = ToolCallAccumulator()
+    reasoning_parts: list[str] = []
+    usage: dict[str, Any] | None = None
     async for line in qoder_stream_lines(sess, body, routing_key):
         if not line.startswith("data:"):
             continue
         delta = extract_delta(line[5:].strip())
+        if delta.usage:
+            usage = delta.usage
+        if delta.reasoning:
+            reasoning_parts.append(delta.reasoning)
         if delta.content:
             full.append(delta.content)
         if delta.tool_calls:
             tool_calls.append(delta.tool_calls)
     content = "".join(full)
+    reasoning_text = "".join(reasoning_parts)
     fallback_tool_calls = None if tool_calls.calls or not tools_enabled else parse_tool_calls_text(content)
     message: dict[str, Any] = {"role": "assistant"}
     if fallback_tool_calls:
@@ -487,11 +660,15 @@ async def complete_openai_response(req: dict[str, Any], sess: SessionContext, ca
         message["content"] = content
     if tool_calls.calls:
         message["tool_calls"] = tool_calls.snapshot()
+    if reasoning_text:
+        message["reasoning_content"] = reasoning_text
+    final_usage = usage or estimate_usage(req, content, reasoning_text)
+    record_usage(model, getattr(getattr(sess, "identity", None), "uid", None), final_usage)
     return {
         "id": completion_id,
         "object": "chat.completion",
         "created": created,
         "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls.calls or fallback_tool_calls else "stop"}],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "usage": final_usage,
     }

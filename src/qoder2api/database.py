@@ -71,6 +71,41 @@ def init_db():
         if not res_auth:
             conn.execute("INSERT INTO settings (key, value) VALUES ('auth_required', '0')")
 
+        # 模型单价（元 / 百万 token），控制台可编辑
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS model_prices (
+                model TEXT PRIMARY KEY,
+                input_price REAL DEFAULT 0,
+                output_price REAL DEFAULT 0
+            )
+            """
+        )
+
+        # 请求用量日志（控制台统计用）
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                model TEXT,
+                account_uid TEXT,
+                prompt_tokens INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                reasoning_tokens INTEGER DEFAULT 0,
+                estimated INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_log(ts)")
+
+        # model_prices.factor 列（幂等）
+        try:
+            conn.execute("ALTER TABLE model_prices ADD COLUMN factor REAL DEFAULT 0")
+        except Exception:
+            pass
+
         # token_expires_at 列（幂等：已存在则忽略）
         try:
             conn.execute("ALTER TABLE accounts ADD COLUMN token_expires_at TEXT")
