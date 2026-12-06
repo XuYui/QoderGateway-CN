@@ -32,6 +32,8 @@ from .tokens import (
     get_account_quota,
     get_all_accounts_quota,
     start_refresh_loop,
+    encrypt_pat,
+    renew_with_pat,
 )
 
 BASE_DIR = os.path.dirname(__file__)
@@ -91,11 +93,12 @@ async def get_session() -> SessionContext:
                         """
                         INSERT OR REPLACE INTO accounts (
                             uid, name, user_type, security_oauth_token, refresh_token, machine_id,
-                            enabled, last_status, last_error
-                        ) VALUES (?, ?, ?, ?, ?, ?, 1, 'ok', NULL)
+                            enabled, last_status, last_error, pat
+                        ) VALUES (?, ?, ?, ?, ?, ?, 1, 'ok', NULL, ?)
                         """,
                         (sess.identity.uid, sess.identity.name or "Environment PAT", sess.identity.user_type,
-                         sess.identity.security_oauth_token, sess.identity.refresh_token, sess.machine_id)
+                         sess.identity.security_oauth_token, sess.identity.refresh_token, sess.machine_id,
+                         encrypt_pat(pat))
                     )
                 db_set_settings("active_uid", sess.identity.uid)
                 add_log(f"Imported environment PAT as account: {sess.identity.name}")
@@ -328,11 +331,12 @@ async def set_session(payload: dict[str, Any], verify: None = Depends(check_gate
                 """
                 INSERT OR REPLACE INTO accounts (
                     uid, name, user_type, security_oauth_token, refresh_token, machine_id,
-                    enabled, last_status, last_error
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, 'ok', ?)
+                    enabled, last_status, last_error, pat
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, 'ok', ?, ?)
                 """,
                 (sess.identity.uid, sess.identity.name or "PAT Account", sess.identity.user_type,
-                 sess.identity.security_oauth_token, sess.identity.refresh_token, sess.machine_id, None)
+                 sess.identity.security_oauth_token, sess.identity.refresh_token, sess.machine_id, None,
+                 encrypt_pat(pat))
             )
             
         db_set_settings("active_uid", sess.identity.uid)
@@ -415,8 +419,10 @@ async def chat_completions(payload: dict[str, Any], authorization: str | None = 
     accounts_data = db_load_accounts()
     enabled_count = sum(1 for acc in accounts_data["accounts"] if acc.get("enabled", True))
     max_retries = max(1, enabled_count)
-    
-    for attempt in range(max_retries):
+    renewed = False
+
+    # 多一轮：账号级鉴权失败时用存的 PAT 重新换 token 再试一次
+    for attempt in range(max_retries + 1):
         try:
             sess = await get_session()
             catalog = await get_model_catalog(sess)
@@ -447,6 +453,13 @@ async def chat_completions(payload: dict[str, Any], authorization: str | None = 
                 return resp
         except Exception as exc:
             current_uid = sess.identity.uid if 'sess' in locals() else "unknown"
+            if is_account_error(exc) and not is_quota_error(exc) and not renewed:
+                renewal = await renew_with_pat(current_uid)
+                if renewal.get("ok"):
+                    renewed = True
+                    add_log(f"Renewed jobToken for {current_uid} via stored PAT. Retrying...", "WARNING")
+                    continue
+                add_log(f"PAT renewal failed for {current_uid}: {renewal.get('error')}", "WARNING")
             if is_account_error(exc):
                 if is_quota_error(exc):
                     # quota 类错误：先发一次请求确认是否真正 exceeded，而不是直接跳过

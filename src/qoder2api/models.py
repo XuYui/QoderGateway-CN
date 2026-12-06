@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,10 @@ from .env import httpx_client_kwargs
 
 MODEL_LIST_URL = "https://gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1"
 MODEL_CACHE_TTL = 600
+# 抓取失败时最多再顶多久的旧目录；超过就不再假装正常
+MODEL_MAX_STALE = 3600
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -163,9 +168,12 @@ async def get_model_catalog(sess: SessionContext) -> ModelCatalog:
             return cached[1] if cached else FALLBACK_CATALOG
         try:
             catalog = await _fetch_model_catalog(sess)
-        except Exception:
+        except Exception as exc:
             _retry_after[cache_key] = time.monotonic() + 30
-            return cached[1] if cached else FALLBACK_CATALOG
+            logger.warning("model list fetch failed for %s: %s", cache_key, exc)
+            if cached and now - cached[0] < MODEL_MAX_STALE:
+                return cached[1]
+            return FALLBACK_CATALOG
         _cache[cache_key] = (time.monotonic(), catalog)
         _retry_after.pop(cache_key, None)
         return catalog

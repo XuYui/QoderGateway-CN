@@ -351,6 +351,21 @@ class ToolCallAccumulator:
         return copy.deepcopy(self.calls)
 
 
+def _raise_if_error_frame(line: str) -> None:
+    """上游把鉴权/限额错误包在 HTTP 200 的 SSE 帧里，不拦下会被当成空帧丢掉。"""
+    if not line.startswith("data:"):
+        return
+    try:
+        obj = json.loads(line[5:].strip())
+    except json.JSONDecodeError:
+        return
+    if not isinstance(obj, dict):
+        return
+    status = obj.get("statusCodeValue")
+    if isinstance(status, int) and status >= 400:
+        raise RuntimeError(f"HTTP {status} {obj.get('body', '')}")
+
+
 async def qoder_stream_lines(sess: SessionContext, body: dict[str, Any], model: str) -> AsyncIterator[str]:
     """POST the Qoder CN COSY-signed agent-chat request and yield SSE lines."""
     body_text = encoding.encode(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -368,6 +383,7 @@ async def qoder_stream_lines(sess: SessionContext, body: dict[str, Any], model: 
                 raise RuntimeError(f"HTTP {response.status_code} {text.decode(errors='replace')}")
             async for line in response.aiter_lines():
                 if line:
+                    _raise_if_error_frame(line)
                     yield line
 
 

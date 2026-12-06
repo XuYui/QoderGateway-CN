@@ -7,12 +7,17 @@ Token 刷新与限额查询（openapi.qoder.sh）
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import os
 import threading
 import time
 from typing import Any
 
 import httpx
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .auth import exchange_job_token, new_machine
 from .database import get_db
 
 OPENAPI = "https://openapi.qoder.sh"
@@ -26,6 +31,62 @@ def _headers() -> dict[str, str]:
         "Accept": "application/json",
         "User-Agent": UA,
     }
+
+
+def _pat_key() -> bytes:
+    raw = os.getenv("QODER_PAT_KEY", "").strip()
+    if not raw:
+        raise RuntimeError("QODER_PAT_KEY 未配置，无法加解密 PAT")
+    key = base64.b64decode(raw)
+    if len(key) != 32:
+        raise RuntimeError("QODER_PAT_KEY 必须是 32 字节的 base64")
+    return key
+
+
+def encrypt_pat(pat: str) -> str:
+    nonce = os.urandom(12)
+    blob = AESGCM(_pat_key()).encrypt(nonce, pat.encode(), None)
+    return base64.b64encode(nonce + blob).decode()
+
+
+def decrypt_pat(blob: str) -> str:
+    raw = base64.b64decode(blob)
+    return AESGCM(_pat_key()).decrypt(raw[:12], raw[12:], None).decode()
+
+
+async def renew_with_pat(uid: str) -> dict[str, Any]:
+    """用存下来的 PAT 重新换 jobToken。refresh_token 失效时走这条路。"""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT uid, name, pat, machine_id FROM accounts WHERE uid = ?", (uid,)
+        ).fetchone()
+    if not row:
+        return {"ok": False, "uid": uid, "error": "账号不存在"}
+    if not row["pat"]:
+        return {"ok": False, "uid": uid, "error": "未保存 PAT，需重新导入"}
+    try:
+        pat = decrypt_pat(row["pat"])
+    except Exception as e:
+        return {"ok": False, "uid": uid, "error": f"PAT 解密失败: {e}"}
+
+    _, machine_token, machine_type = new_machine()
+    try:
+        data = await exchange_job_token(pat, row["machine_id"], machine_token, machine_type)
+    except Exception as e:
+        return {"ok": False, "uid": uid, "error": str(e)}
+
+    new_tok = str(data.get("securityOauthToken") or "").strip()
+    new_rt = str(data.get("refreshToken") or "").strip()
+    if not new_tok:
+        return {"ok": False, "uid": uid, "error": "响应缺少 securityOauthToken"}
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE accounts SET security_oauth_token = ?, refresh_token = ?, "
+            "last_status = 'ok', last_error = NULL WHERE uid = ?",
+            (new_tok, new_rt, uid),
+        )
+    return {"ok": True, "uid": uid, "name": row["name"]}
 
 
 def refresh_one_account(uid: str) -> dict[str, Any]:
@@ -129,13 +190,25 @@ _refresh_thread: threading.Thread | None = None
 _refresh_lock = threading.Lock()
 
 
+def _enabled_uids() -> list[str]:
+    with get_db() as conn:
+        return [r["uid"] for r in conn.execute("SELECT uid FROM accounts WHERE enabled = 1").fetchall()]
+
+
 def _refresh_loop() -> None:
     while True:
         time.sleep(REFRESH_INTERVAL)
         try:
-            refresh_all_account_tokens()
+            ok_uids = {r["uid"] for r in refresh_all_account_tokens()["results"] if r.get("ok")}
         except Exception:
-            pass
+            ok_uids = set()
+        for uid in _enabled_uids():
+            if uid in ok_uids:
+                continue
+            try:
+                asyncio.run(renew_with_pat(uid))
+            except Exception:
+                pass
 
 
 def start_refresh_loop() -> None:

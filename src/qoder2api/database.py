@@ -77,5 +77,11 @@ def init_db():
         except Exception:
             pass
 
+        # pat 列：加密后的 PAT，jobToken 失效时用它重新换取
+        try:
+            conn.execute("ALTER TABLE accounts ADD COLUMN pat TEXT")
+        except Exception:
+            pass
+
 
 init_db()
