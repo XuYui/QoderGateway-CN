@@ -26,6 +26,7 @@ from .accounts import (
     batch_import_accounts,
 )
 from .registrar import get_registrar_status, start_registration, stop_registration
+from .usage import get_prices, save_prices, usage_summary
 from .tokens import (
     refresh_all_account_tokens,
     refresh_one_account,
@@ -270,6 +271,25 @@ async def delete_account(uid: str, verify: None = Depends(check_gateway_token)) 
                 conn.execute("DELETE FROM settings WHERE key = 'active_uid'")
     add_log(f"Deleted account UID: {uid}")
     return {"status": "ok"}
+
+
+@app.get("/ui/usage/prices")
+async def ui_usage_prices(verify: None = Depends(check_gateway_token)) -> dict[str, Any]:
+    """控制台：读取各模型单价（元 / 百万 token）。"""
+    return {"prices": get_prices(), "currency": "CNY"}
+
+
+@app.post("/ui/usage/prices")
+async def ui_usage_prices_save(payload: dict[str, Any], verify: None = Depends(check_gateway_token)) -> dict[str, Any]:
+    """控制台：保存各模型单价。payload={"items":[{"model":..,"input":..,"output":..}]}"""
+    items = payload.get("items") if isinstance(payload, dict) else None
+    return {"prices": save_prices(items or []), "currency": "CNY"}
+
+
+@app.get("/ui/usage")
+async def ui_usage(days: int = 7, verify: None = Depends(check_gateway_token)) -> dict[str, Any]:
+    """控制台：本地累计 token 用量（总量 / 今日 / 按模型 / 最近 N 天）。"""
+    return usage_summary(days)
 
 
 @app.get("/ui/logs")

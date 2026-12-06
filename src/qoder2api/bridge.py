@@ -13,6 +13,7 @@ from . import encoding
 from .auth import SessionContext, bearer_headers
 from .env import httpx_client_kwargs
 from .models import ModelCatalog
+from .usage import record_usage
 
 
 QODER_CHAT_URL = "https://gateway.qoder.com.cn/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
@@ -612,6 +613,7 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
     yield event(make_chunk(chunk_id, created, model, {}, finish_reason))
 
     final_usage = usage or estimate_usage(req, "".join(completion_parts), "".join(reasoning_parts))
+    record_usage(model, getattr(getattr(sess, "identity", None), "uid", None), final_usage)
     stream_options = req.get("stream_options") if isinstance(req.get("stream_options"), dict) else {}
     if final_usage and (stream_options.get("include_usage") or os.getenv("QODER_ALWAYS_USAGE") == "1"):
         yield event({
@@ -661,6 +663,7 @@ async def complete_openai_response(req: dict[str, Any], sess: SessionContext, ca
     if reasoning_text:
         message["reasoning_content"] = reasoning_text
     final_usage = usage or estimate_usage(req, content, reasoning_text)
+    record_usage(model, getattr(getattr(sess, "identity", None), "uid", None), final_usage)
     return {
         "id": completion_id,
         "object": "chat.completion",

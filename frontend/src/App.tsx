@@ -16,6 +16,16 @@ interface Account {
 interface AccountsConfig { accounts: Account[]; active_uid: string | null }
 interface UIStatus { ready: boolean; mode: string; username: string | null; uid: string | null; user_type: string | null; error: string | null; accounts_count: number }
 interface APIConfig { auth_required: boolean; allowed_keys: string[] }
+interface UsageBucket { requests: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; reasoning_tokens: number; cost: number }
+interface UsageStats {
+  all: UsageBucket
+  today: UsageBucket
+  models: { model: string; requests: number; total_tokens: number; prompt_tokens: number; completion_tokens: number; cost: number; priced: boolean; factor: number }[]
+  daily: { date: string; requests: number; total_tokens: number }[]
+  prices: Record<string, { input: number; output: number; factor: number }>
+  base_price?: { input: number; output: number }
+  currency: string
+}
 interface Message { role: 'user' | 'assistant'; content: string }
 type TabId = 'dashboard' | 'accounts' | 'playground' | 'api-keys' | 'logs' | 'register'
 type AppTabId = TabId
@@ -323,6 +333,10 @@ export default function App() {
   const [apiConfig, setApiConfig] = useState<APIConfig>({ auth_required: false, allowed_keys: [] })
   const [logs, setLogs] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
+  const [usage, setUsage] = useState<UsageStats | null>(null)
+  const [showPrices, setShowPrices] = useState(false)
+  const [priceDraft, setPriceDraft] = useState<Record<string, { input: string; output: string; factor: number }>>({})
+  const [savingPrices, setSavingPrices] = useState(false)
 
   const [chatMessages, setChatMessages] = useState<Message[]>([
     { role: 'assistant', content: 'Hello! I am the QoderGate AI assistant. Ask me anything — I support Markdown and LaTeX math.' }
@@ -447,6 +461,40 @@ export default function App() {
   const fetchApiConfig = useCallback(async () => {
     try { const resp = await authedFetch('/ui/config'); const data = await resp.json(); setApiConfig(data) } catch { /* */ }
   }, [authedFetch])
+  const fetchUsage = useCallback(async () => {
+    try { const resp = await authedFetch('/ui/usage'); const data = await resp.json(); setUsage(data) } catch { /* */ }
+  }, [authedFetch])
+  const openPrices = useCallback(async () => {
+    try {
+      const resp = await authedFetch('/ui/usage/prices')
+      const data = await resp.json()
+      const prices: Record<string, { input: number; output: number; factor: number }> = data.prices || {}
+      const names = Array.from(new Set([...(usage?.models || []).map((m) => m.model), ...Object.keys(prices)]))
+      const draft: Record<string, { input: string; output: string; factor: number }> = {}
+      for (const n of names) {
+        const p = prices[n] || { input: 0, output: 0, factor: 0 }
+        draft[n] = { input: p.input ? String(p.input) : '', output: p.output ? String(p.output) : '', factor: p.factor || 0 }
+      }
+      setPriceDraft(draft)
+      setShowPrices(true)
+    } catch { pushToast('ERROR', lang === 'zh' ? '单价加载失败' : 'Failed to load prices', '') }
+  }, [authedFetch, usage, lang, pushToast])
+  const savePrices = useCallback(async () => {
+    setSavingPrices(true)
+    try {
+      const items = Object.entries(priceDraft).map(([model, v]) => ({ model, input: Number(v.input) || 0, output: Number(v.output) || 0 }))
+      const resp = await authedFetch('/ui/usage/prices', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items }),
+      })
+      if (resp.ok) {
+        pushToast('SUCCESS', lang === 'zh' ? '单价已保存' : 'Prices saved', '')
+        setShowPrices(false)
+        fetchUsage()
+      } else {
+        pushToast('ERROR', lang === 'zh' ? '保存失败' : 'Save failed', '')
+      }
+    } catch { pushToast('ERROR', lang === 'zh' ? '保存失败' : 'Save failed', '') } finally { setSavingPrices(false) }
+  }, [authedFetch, priceDraft, lang, pushToast, fetchUsage])
   const doBatchImport = useCallback(async () => {
     let records: unknown
     try { records = JSON.parse(batchJson) } catch { pushToast('ERROR', lang === 'zh' ? 'JSON 解析失败' : 'Invalid JSON', ''); return }
@@ -524,12 +572,12 @@ export default function App() {
 
   useEffect(() => {
     if (!token) return
-    fetchStatus(); fetchAccounts(); fetchApiConfig(); fetchLogs(); fetchRegStatus()
+    fetchStatus(); fetchAccounts(); fetchApiConfig(); fetchLogs(); fetchRegStatus(); fetchUsage()
     const si = setInterval(fetchStatus, 6000)
     const li = setInterval(() => { if (activeTab === 'logs') fetchLogs() }, 3000)
     const ri = setInterval(() => { if (activeTab === 'register' && regStatus?.running) fetchRegStatus() }, 2000)
     return () => { clearInterval(si); clearInterval(li); clearInterval(ri) }
-  }, [token, activeTab, fetchStatus, fetchAccounts, fetchApiConfig, fetchLogs, fetchRegStatus, regStatus?.running])
+  }, [token, activeTab, fetchStatus, fetchAccounts, fetchApiConfig, fetchLogs, fetchRegStatus, fetchUsage, regStatus?.running])
 
   useEffect(() => { if (activeTab === 'logs') logEndRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [logs, activeTab])
   useEffect(() => { if (activeTab === 'playground') chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [chatMessages, activeTab])
@@ -844,6 +892,16 @@ export default function App() {
   }
 
   // ─── MAIN LAYOUT ───
+  const quotaTotals = quotaList
+    ? quotaList.reduce((acc, q) => {
+        const uq = (q as { quota?: { userQuota?: { total?: number; used?: number; remaining?: number } } }).quota?.userQuota || {}
+        acc.total += uq.total || 0
+        acc.used += uq.used || 0
+        acc.remaining += uq.remaining || 0
+        return acc
+      }, { total: 0, used: 0, remaining: 0 })
+    : null
+
   const { bc, title } = pageMeta[activeTab]
 
   return (
@@ -910,6 +968,76 @@ export default function App() {
                     <div className="text-[12px] text-body mt-2">{stat.detail}</div>
                   </div>
                 ))}
+              </section>
+
+              <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-6">
+                {[
+                  { label: lang === 'zh' ? '总请求' : 'Total requests', value: usage ? usage.all.requests.toLocaleString() : '—', detail: usage ? `${lang === 'zh' ? '今日' : 'today'} ${usage.today.requests.toLocaleString()}` : '' },
+                  { label: lang === 'zh' ? '总 token' : 'Total tokens', value: usage ? usage.all.total_tokens.toLocaleString() : '—', detail: usage ? `↑ ${usage.all.prompt_tokens.toLocaleString()} · ↓ ${usage.all.completion_tokens.toLocaleString()}` : '' },
+                  { label: lang === 'zh' ? '今日 token' : 'Today tokens', value: usage ? usage.today.total_tokens.toLocaleString() : '—', detail: usage ? `${lang === 'zh' ? '其中思考' : 'reasoning'} ${usage.today.reasoning_tokens.toLocaleString()}` : '' },
+                  { label: lang === 'zh' ? '总费用' : 'Total cost', value: usage ? `¥${usage.all.cost.toFixed(2)}` : '—', detail: usage ? `${lang === 'zh' ? '今日' : 'today'} ¥${usage.today.cost.toFixed(2)}` : '' },
+                  { label: lang === 'zh' ? '剩余额度' : 'Quota left', value: quotaTotals ? quotaTotals.remaining.toLocaleString() : '—', detail: quotaTotals ? `${lang === 'zh' ? '总额' : 'of'} ${quotaTotals.total.toLocaleString()}` : (lang === 'zh' ? '点刷新' : 'click refresh'), action: true }
+                ].map((stat, i) => (
+                  <div key={i} className="stat-card bg-surface-card border border-hairline p-6 rounded-xl hover:shadow-[0_4px_16px_rgba(0,0,0,0.04)] transition-all cursor-default">
+                    <div className="flex items-start justify-between">
+                      <div className="text-[12px] font-semibold text-body mb-2 uppercase tracking-widest">{stat.label}</div>
+                      {stat.action && <button onClick={() => { loadQuota() }} className="text-[11px] font-bold text-body hover:text-ink">{lang === 'zh' ? '刷新' : 'Refresh'}</button>}
+                    </div>
+                    <div className="font-display-sm text-ink">{stat.value}</div>
+                    <div className="text-[12px] text-body mt-2">{stat.detail}</div>
+                  </div>
+                ))}
+              </section>
+
+              <section className="bg-surface-card border border-hairline p-6 rounded-2xl">
+                <div className="flex items-center justify-between mb-4">
+                  <div className="text-[12px] font-semibold text-body uppercase tracking-widest">{lang === 'zh' ? '最近 7 天用量' : 'Last 7 days'}</div>
+                  <div className="flex items-center gap-3">
+                  <button onClick={() => { fetchUsage() }} className="text-xs font-bold text-body hover:text-ink">{lang === 'zh' ? '刷新' : 'Refresh'}</button>
+                  <button onClick={() => { openPrices() }} className="text-xs font-bold text-body hover:text-ink">{lang === 'zh' ? '单价设置' : 'Prices'}</button>
+                  </div>
+                </div>
+                <div className="flex items-end gap-2 h-28">
+                  {(usage?.daily || []).map((d) => {
+                    const max = Math.max(1, ...(usage?.daily || []).map((x) => x.total_tokens))
+                    const h = Math.max(3, Math.round((d.total_tokens / max) * 96))
+                    return (
+                      <div key={d.date} className="flex-1 flex flex-col items-center justify-end gap-1" title={`${d.date} · ${d.total_tokens.toLocaleString()} tokens · ${d.requests} req`}>
+                        <div className="w-full rounded-t bg-ink/15" style={{ height: h }}></div>
+                        <div className="text-[10px] text-body">{d.date.slice(5)}</div>
+                      </div>
+                    )
+                  })}
+                </div>
+                <div className="mt-5 space-y-1.5">
+                  {(usage?.models || []).slice(0, 6).map((m) => (
+                    <div key={m.model} className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-ink">{m.model || 'unknown'}</span>
+                      <span className="text-body">{m.factor ? `${m.factor}× · ` : ''}{m.total_tokens.toLocaleString()} tok · {m.requests} req{m.priced ? ` · ¥${m.cost.toFixed(4)}` : (lang === 'zh' ? ' · 未定价' : ' · no price')}</span>
+                    </div>
+                  ))}
+                  {(!usage || usage.models.length === 0) && <div className="text-xs text-body">{lang === 'zh' ? '暂无数据（从本次更新后开始记录）' : 'No data yet (recorded from this update onward)'}</div>}
+                  {showPrices && (
+                    <div className="mt-5 border-t border-hairline pt-4">
+                      <div className="text-[12px] font-semibold text-body uppercase tracking-widest mb-3">{lang === 'zh' ? '单价设置（元 / 百万 token）' : 'Unit price (CNY per 1M tokens)'}<span className="ml-2 normal-case tracking-normal font-normal text-body">{lang === 'zh' ? '· 1.0× 基准' : '· base 1.0×'} ¥{usage?.base_price?.input ?? 4} / ¥{usage?.base_price?.output ?? 16}</span></div>
+                      <div className="space-y-2">
+                        {Object.entries(priceDraft).map(([name, v]) => (
+                          <div key={name} className="flex items-center gap-2">
+                            <div className="w-44 text-xs font-semibold text-ink truncate" title={name}>{name}</div>
+                            <div className="w-12 text-[11px] text-body text-right">{v.factor ? `${v.factor}×` : '—'}</div>
+                            <input value={v.input} onChange={(e) => setPriceDraft((prev) => ({ ...prev, [name]: { ...prev[name], input: e.target.value } }))} placeholder={lang === 'zh' ? '输入' : 'in'} className="w-24 px-2 py-1 border border-hairline rounded bg-surface text-xs text-ink" />
+                            <input value={v.output} onChange={(e) => setPriceDraft((prev) => ({ ...prev, [name]: { ...prev[name], output: e.target.value } }))} placeholder={lang === 'zh' ? '输出' : 'out'} className="w-24 px-2 py-1 border border-hairline rounded bg-surface text-xs text-ink" />
+                          </div>
+                        ))}
+                        {Object.keys(priceDraft).length === 0 && <div className="text-xs text-body">{lang === 'zh' ? '暂无模型' : 'No models yet'}</div>}
+                      </div>
+                      <div className="flex gap-2 mt-4">
+                        <button onClick={() => { savePrices() }} disabled={savingPrices} className="bg-ink text-white font-bold px-4 py-2 rounded-lg text-xs disabled:opacity-50">{savingPrices ? '...' : (lang === 'zh' ? '保存' : 'Save')}</button>
+                        <button onClick={() => { setShowPrices(false) }} className="px-4 py-2 rounded-lg text-xs font-bold text-body border border-hairline">{lang === 'zh' ? '取消' : 'Cancel'}</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </section>
 
               <section className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
