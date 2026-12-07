@@ -16,8 +16,32 @@ from .models import EFFORT_LEVELS, ModelCatalog, ModelInfo, normalize_effort
 from .usage import record_usage
 
 
-class UnsupportedEffort(ValueError):
+class RequestRejected(ValueError):
+    """请求里有网关无法如实处理的参数或内容。"""
+
+
+class UnsupportedEffort(RequestRejected):
     """客户端请求的思考强度不在该模型支持的档位里。"""
+
+
+class UnsupportedInput(RequestRejected):
+    """请求里有网关无法透传给上游的内容。"""
+
+
+def find_image_parts(messages: Any) -> bool:
+    """上游要求先把图片上传换取 URL 才能带进对话，网关没有这条链路。"""
+    if not isinstance(messages, list):
+        return False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in {"image_url", "input_image"}:
+                return True
+    return False
 
 
 def normalize_stop(req: dict[str, Any]) -> list[str]:
@@ -337,6 +361,11 @@ def build_qoder_messages(template_messages: list[dict[str, Any]], incoming: list
 def build_qoder_body(req: dict[str, Any], sess: SessionContext, catalog: ModelCatalog | None = None) -> tuple[dict[str, Any], str, str, bool]:
     """Build the Qoder CN agent-chat request body from an OpenAI request."""
     requested_model = str(req.get("model") or "").strip()
+    if find_image_parts(req.get("messages")):
+        raise UnsupportedInput(
+            "image input is not supported: the upstream requires uploading images "
+            "first, which this gateway does not implement. Send text only."
+        )
     model_info = catalog.resolve(requested_model) if catalog else None
     if not requested_model and catalog:
         model_info = catalog.default()
