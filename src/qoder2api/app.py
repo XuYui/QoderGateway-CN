@@ -21,6 +21,7 @@ from .bridge import (
     RequestRejected,
     complete_openai_response,
     stream_openai_response,
+    UpstreamRateLimited,
 )
 from .config import load_config, save_config
 from .database import get_db
@@ -97,8 +98,8 @@ def _is_openai_route(request: Request) -> bool:
 @app.exception_handler(HTTPException)
 async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
     if _is_openai_route(request):
-        return JSONResponse(status_code=exc.status_code, content=_openai_error(exc.status_code, str(exc.detail)))
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        return JSONResponse(status_code=exc.status_code, content=_openai_error(exc.status_code, str(exc.detail)), headers=exc.headers)
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
 
 
 @app.exception_handler(RequestValidationError)
@@ -473,6 +474,22 @@ def is_account_error(exc: Exception) -> bool:
     return False
 
 
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    """存活探针：不碰上游、不需要鉴权。"""
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+async def health_ready() -> dict[str, Any]:
+    """就绪探针：本地是否有可用账号。不请求上游。"""
+    data = db_load_accounts()
+    enabled = [acc for acc in data["accounts"] if acc.get("enabled", True)]
+    if not enabled:
+        raise HTTPException(status_code=503, detail="no enabled account")
+    return {"status": "ok", "accounts": len(enabled)}
+
+
 @app.get("/models")
 @app.get("/v1/models")
 async def list_models(authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -542,6 +559,13 @@ async def chat_completions(payload: dict[str, Any], authorization: str | None = 
                 resp = await complete_openai_response(payload, sess, catalog)
                 add_log("Completion request finished successfully.")
                 return resp
+        except UpstreamRateLimited as exc:
+            add_log(f"Upstream rate limited: {exc}", "WARNING")
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
         except RequestRejected as exc:
             add_log(f"Rejected request: {exc}", "WARNING")
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -947,6 +971,13 @@ async def create_response(payload: dict[str, Any], authorization: str | None = H
                 return StreamingResponse(stream_responses(req, sess, catalog), media_type="text/event-stream")
             chat = await complete_openai_response(req, sess, catalog)
             return build_response_object(chat)
+        except UpstreamRateLimited as exc:
+            add_log(f"Upstream rate limited: {exc}", "WARNING")
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
         except RequestRejected as exc:
             add_log(f"Rejected request: {exc}", "WARNING")
             raise HTTPException(status_code=400, detail=str(exc)) from exc

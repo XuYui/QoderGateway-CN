@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .auth import exchange_job_token, new_machine
 from .database import get_db
 
-OPENAPI = "https://openapi.qoder.sh"
+OPENAPI = "https://gateway.qoder.com.cn"
 UA = "qoder/1.1.16"
 REFRESH_INTERVAL = 6 * 3600  # 6 小时
 
