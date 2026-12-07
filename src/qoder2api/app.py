@@ -1,6 +1,10 @@
 import argparse
 import collections
+import json
 import os
+import time
+import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,7 +17,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import SessionContext, create_session, load_local_session
-from .bridge import UnsupportedEffort, complete_openai_response, stream_openai_response
+from .bridge import (
+    RequestRejected,
+    complete_openai_response,
+    stream_openai_response,
+)
 from .config import load_config, save_config
 from .database import get_db
 from .env import env_bool
@@ -534,7 +542,7 @@ async def chat_completions(payload: dict[str, Any], authorization: str | None = 
                 resp = await complete_openai_response(payload, sess, catalog)
                 add_log("Completion request finished successfully.")
                 return resp
-        except UnsupportedEffort as exc:
+        except RequestRejected as exc:
             add_log(f"Rejected request: {exc}", "WARNING")
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
@@ -572,6 +580,368 @@ async def chat_completions(payload: dict[str, Any], authorization: str | None = 
                 add_log(f"Transient error on account {current_uid}: {exc}. Not rotating account.", "WARNING")
                 raise HTTPException(status_code=502, detail=str(exc))
                 
+    raise HTTPException(status_code=502, detail="Request failed on all available accounts.")
+
+
+# ---------------------------------------------------------------------------
+# OpenAI Responses API
+# ---------------------------------------------------------------------------
+def _responses_text(content: Any) -> str:
+    """Responses 的 content 可能是字符串或 input_text / output_text 片段。"""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append(part)
+        elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            parts.append(part["text"])
+    return "\n\n".join(p for p in parts if p)
+
+
+def responses_to_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """把 Responses 请求翻译成内部的 chat 请求。"""
+    messages: list[dict[str, Any]] = []
+    instructions = payload.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        messages.append({"role": "system", "content": instructions})
+
+    raw_input = payload.get("input")
+    if isinstance(raw_input, str):
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        for item in raw_input:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "function_call_output":
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id") or item.get("id") or "",
+                    "content": _responses_text(item.get("output")),
+                })
+                continue
+            text = _responses_text(item.get("content"))
+            if text:
+                messages.append({"role": item.get("role") or "user", "content": text})
+
+    req: dict[str, Any] = {
+        "model": payload.get("model", "lite"),
+        "messages": messages,
+        "stream": bool(payload.get("stream")),
+    }
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning.get("effort"):
+        req["reasoning_effort"] = reasoning["effort"]
+    for src, dst in (("temperature", "temperature"), ("top_p", "top_p"), ("max_output_tokens", "max_tokens")):
+        if src in payload:
+            req[dst] = payload[src]
+
+    tools = payload.get("tools")
+    if isinstance(tools, list) and tools:
+        converted = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                converted.append(tool)
+            elif tool.get("type") == "function" and tool.get("name"):
+                converted.append({
+                    "type": "function",
+                    "function": {
+                        "name": tool.get("name"),
+                        "description": tool.get("description", ""),
+                        "parameters": tool.get("parameters") or {"type": "object", "properties": {}},
+                    },
+                })
+        if converted:
+            req["tools"] = converted
+    return req
+
+
+def build_response_object(chat: dict[str, Any]) -> dict[str, Any]:
+    """把 chat.completion 结果包装成 Responses 的 response 对象。"""
+    choice = (chat.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    output: list[dict[str, Any]] = []
+
+    reasoning = message.get("reasoning_content")
+    if reasoning:
+        output.append({
+            "type": "reasoning",
+            "id": "rs_" + uuid.uuid4().hex[:24],
+            "summary": [{"type": "summary_text", "text": reasoning}],
+        })
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        output.append({
+            "type": "function_call",
+            "id": "fc_" + uuid.uuid4().hex[:24],
+            "call_id": call.get("id") or "",
+            "name": function.get("name") or "",
+            "arguments": function.get("arguments") or "",
+            "status": "completed",
+        })
+    content = message.get("content")
+    if content:
+        output.append({
+            "type": "message",
+            "id": "msg_" + uuid.uuid4().hex[:24],
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": content, "annotations": []}],
+        })
+
+    usage = chat.get("usage") or {}
+    return {
+        "id": "resp_" + uuid.uuid4().hex[:24],
+        "object": "response",
+        "created_at": chat.get("created", 0),
+        "status": "completed",
+        "model": chat.get("model", ""),
+        "output": output,
+        "output_text": content or "",
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+            "total_tokens": usage.get("total_tokens", 0),
+            "input_tokens_details": {
+                "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+            },
+            "output_tokens_details": {
+                "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0),
+            },
+        },
+        "tools": [],
+        "tool_choice": "auto",
+        "parallel_tool_calls": True,
+        "metadata": {},
+    }
+
+
+async def stream_responses(req: dict[str, Any], sess: SessionContext, catalog: Any) -> AsyncIterator[str]:
+    """把 chat.completion 的 SSE 流转成 Responses 的事件流。"""
+    resp_id = "resp_" + uuid.uuid4().hex[:24]
+    msg_id = "msg_" + uuid.uuid4().hex[:24]
+    created = int(time.time())
+    model = str(req.get("model") or "")
+    sequence = 0
+
+    def send(event: str, data: dict[str, Any]) -> str:
+        nonlocal sequence
+        sequence += 1
+        data["sequence_number"] = sequence
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+    def envelope(status: str, output: list[dict[str, Any]] | None = None, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = {
+            "id": resp_id,
+            "object": "response",
+            "created_at": created,
+            "status": status,
+            "model": model,
+            "output": output or [],
+            "output_text": "",
+            "metadata": {},
+        }
+        if usage is not None:
+            body["usage"] = usage
+        return body
+
+    text_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls: dict[int, dict[str, Any]] = {}
+    message_open = False
+    reasoning_open = False
+    usage: dict[str, Any] | None = None
+
+    yield send("response.created", {"type": "response.created", "response": envelope("in_progress")})
+    yield send("response.in_progress", {"type": "response.in_progress", "response": envelope("in_progress")})
+
+    async for raw in stream_openai_response(req, sess, catalog):
+        if not raw.startswith("data: "):
+            continue
+        body = raw[6:].strip()
+        if body == "[DONE]":
+            break
+        try:
+            chunk = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        if chunk.get("usage"):
+            chat_usage = chunk["usage"]
+            usage = {
+                "input_tokens": chat_usage.get("prompt_tokens", 0),
+                "output_tokens": chat_usage.get("completion_tokens", 0),
+                "total_tokens": chat_usage.get("total_tokens", 0),
+                "input_tokens_details": {
+                    "cached_tokens": (chat_usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+                },
+                "output_tokens_details": {
+                    "reasoning_tokens": (chat_usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0),
+                },
+            }
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("reasoning_content"):
+                if not reasoning_open:
+                    reasoning_open = True
+                    yield send("response.output_item.added", {
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"type": "reasoning", "id": "rs_" + uuid.uuid4().hex[:24], "summary": []},
+                    })
+                reasoning_parts.append(delta["reasoning_content"])
+                yield send("response.reasoning_summary_text.delta", {
+                    "type": "response.reasoning_summary_text.delta",
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "delta": delta["reasoning_content"],
+                })
+            for call in delta.get("tool_calls") or []:
+                index = call.get("index", 0)
+                function = call.get("function") or {}
+                if index not in tool_calls:
+                    tool_calls[index] = {"id": call.get("id") or "", "name": function.get("name") or "", "arguments": ""}
+                    yield send("response.output_item.added", {
+                        "type": "response.output_item.added",
+                        "output_index": len(tool_calls),
+                        "item": {
+                            "type": "function_call",
+                            "id": "fc_" + uuid.uuid4().hex[:24],
+                            "call_id": tool_calls[index]["id"],
+                            "name": tool_calls[index]["name"],
+                            "arguments": "",
+                            "status": "in_progress",
+                        },
+                    })
+                if function.get("arguments"):
+                    tool_calls[index]["arguments"] += function["arguments"]
+                    yield send("response.function_call_arguments.delta", {
+                        "type": "response.function_call_arguments.delta",
+                        "output_index": len(tool_calls),
+                        "item_id": "fc_" + tool_calls[index]["id"],
+                        "delta": function["arguments"],
+                    })
+            if delta.get("content"):
+                if not message_open:
+                    message_open = True
+                    yield send("response.output_item.added", {
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"type": "message", "id": msg_id, "role": "assistant", "status": "in_progress", "content": []},
+                    })
+                    yield send("response.content_part.added", {
+                        "type": "response.content_part.added",
+                        "output_index": 0,
+                        "content_index": 0,
+                        "item_id": msg_id,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    })
+                text_parts.append(delta["content"])
+                yield send("response.output_text.delta", {
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "item_id": msg_id,
+                    "delta": delta["content"],
+                })
+
+    text = "".join(text_parts)
+    reasoning = "".join(reasoning_parts)
+    if message_open:
+        yield send("response.output_text.done", {
+            "type": "response.output_text.done",
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": msg_id,
+            "text": text,
+        })
+        yield send("response.content_part.done", {
+            "type": "response.content_part.done",
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": msg_id,
+            "part": {"type": "output_text", "text": text, "annotations": []},
+        })
+        yield send("response.output_item.done", {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": msg_id,
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            },
+        })
+
+    final_output: list[dict[str, Any]] = []
+    if reasoning:
+        final_output.append({
+            "type": "reasoning",
+            "id": "rs_" + uuid.uuid4().hex[:24],
+            "summary": [{"type": "summary_text", "text": reasoning}],
+        })
+    for index in sorted(tool_calls):
+        call = tool_calls[index]
+        final_output.append({
+            "type": "function_call",
+            "id": "fc_" + uuid.uuid4().hex[:24],
+            "call_id": call["id"],
+            "name": call["name"],
+            "arguments": call["arguments"],
+            "status": "completed",
+        })
+    if text:
+        final_output.append({
+            "type": "message",
+            "id": msg_id,
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+
+    done = envelope("completed", final_output, usage)
+    done["output_text"] = text
+    yield send("response.completed", {"type": "response.completed", "response": done})
+
+
+@app.post("/v1/responses")
+async def create_response(payload: dict[str, Any], authorization: str | None = Header(default=None)):
+    config = load_config()
+    if config.get("auth_required", False):
+        incoming_key = authorization[len("Bearer "):].strip() if authorization and authorization.startswith("Bearer ") else None
+        if not incoming_key or incoming_key not in config.get("allowed_keys", []):
+            raise HTTPException(status_code=401, detail="Invalid or missing API Key")
+
+    req = responses_to_chat_request(payload)
+    add_log(f"Incoming responses request: model={req.get('model')}, stream={req.get('stream')}")
+    renewed = False
+
+    for _ in range(2):
+        try:
+            sess = await get_session()
+            catalog = await get_model_catalog(sess)
+            if req.get("stream"):
+                return StreamingResponse(stream_responses(req, sess, catalog), media_type="text/event-stream")
+            chat = await complete_openai_response(req, sess, catalog)
+            return build_response_object(chat)
+        except RequestRejected as exc:
+            add_log(f"Rejected request: {exc}", "WARNING")
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            current_uid = sess.identity.uid if 'sess' in locals() else "unknown"
+            if is_account_error(exc) and not is_quota_error(exc) and not renewed:
+                renewal = await renew_with_pat(current_uid)
+                if renewal.get("ok"):
+                    renewed = True
+                    add_log(f"Renewed jobToken for {current_uid} via stored PAT. Retrying...", "WARNING")
+                    continue
+            add_log(f"Responses request failed on {current_uid}: {exc}", "WARNING")
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     raise HTTPException(status_code=502, detail="Request failed on all available accounts.")
 
 
