@@ -24,26 +24,6 @@ class UnsupportedEffort(RequestRejected):
     """客户端请求的思考强度不在该模型支持的档位里。"""
 
 
-class UnsupportedInput(RequestRejected):
-    """请求里有网关无法透传给上游的内容。"""
-
-
-def find_image_parts(messages: Any) -> bool:
-    """上游要求先把图片上传换取 URL 才能带进对话，网关没有这条链路。"""
-    if not isinstance(messages, list):
-        return False
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if isinstance(part, dict) and part.get("type") in {"image_url", "input_image"}:
-                return True
-    return False
-
-
 def normalize_stop(req: dict[str, Any]) -> list[str]:
     raw = req.get("stop")
     if isinstance(raw, str):
@@ -217,6 +197,55 @@ def normalize_content(content: Any) -> str:
     return normalize_content_part(content)
 
 
+IMAGE_PART_TYPES = {"image_url", "input_image"}
+
+
+def _image_part_url(part: dict[str, Any]) -> str | None:
+    value = part.get("image_url")
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, dict) and isinstance(value.get("url"), str):
+        return value["url"] or None
+    if isinstance(part.get("url"), str):
+        return part["url"] or None
+    return None
+
+
+def message_parts(message: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    """把一条消息拆成 (纯文本, 图片 part 列表)，图片保持原样交给上游。"""
+    content = message.get("content")
+    if content is None:
+        content = message.get("contents")
+    texts: list[str] = []
+    images: list[dict[str, Any]] = []
+
+    def walk(value: Any) -> None:
+        if value is None:
+            return
+        if isinstance(value, str):
+            texts.append(value)
+            return
+        if isinstance(value, dict):
+            if value.get("type") in IMAGE_PART_TYPES:
+                url = _image_part_url(value)
+                if url:
+                    images.append({"type": "image_url", "image_url": {"url": url}})
+                return
+            if isinstance(value.get("text"), str):
+                texts.append(value["text"])
+                return
+            if isinstance(value.get("content"), (dict, list)):
+                walk(value["content"])
+                return
+            return
+        if isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(content)
+    return "\n\n".join(text for text in texts if text.strip()), images
+
+
 def normalize_content_part(item: Any) -> str:
     if item is None:
         return ""
@@ -225,10 +254,8 @@ def normalize_content_part(item: Any) -> str:
     if isinstance(item, dict):
         if isinstance(item.get("text"), str):
             return item["text"]
-        if item.get("type") in {"image_url", "input_image"} and isinstance(item.get("image_url"), dict):
-            url = item["image_url"].get("url")
-            if isinstance(url, str):
-                return f"[image] {url}"
+        if item.get("type") in IMAGE_PART_TYPES:
+            return ""
         if isinstance(item.get("content"), (dict, list)):
             return normalize_content(item["content"])
         return json.dumps(item, ensure_ascii=False)
@@ -249,11 +276,16 @@ def extract_latest_user_prompt(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
-def build_user_message(text: str) -> dict[str, Any]:
+def build_user_message(text: str, images: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = []
+    if text:
+        parts.append({"type": "text", "text": text})
+    parts.extend(images or [])
+    # 上游在带图片时要求 content 也是 part 数组，纯文本时保持空字符串
     return {
         "role": "user",
-        "content": "",
-        "contents": [{"type": "text", "text": text}],
+        "content": parts if images else "",
+        "contents": parts,
         "response_meta": blank_response_meta(),
         "reasoning_content_signature": "",
     }
@@ -317,7 +349,7 @@ def convert_incoming_message(message: dict[str, Any], tools_enabled: bool) -> di
     role = message.get("role", "user")
     if role == "developer":
         role = "system"
-    text = normalize_message_text(message)
+    text, images = message_parts(message)
     if not tools_enabled and message.get("tool_calls"):
         calls = json.dumps(message["tool_calls"], ensure_ascii=False)
         text = f"{text}\n\nTool calls:\n{calls}" if text.strip() else f"Tool calls:\n{calls}"
@@ -331,10 +363,10 @@ def convert_incoming_message(message: dict[str, Any], tools_enabled: bool) -> di
             return out
         role = "user"
         text = render_tool_result(message, text)
-    if not text.strip() and not (tools_enabled and role == "assistant" and message.get("tool_calls")):
+    if not text.strip() and not images and not (tools_enabled and role == "assistant" and message.get("tool_calls")):
         return None
     if role == "user":
-        return build_user_message(text)
+        return build_user_message(text, images)
     out = build_structured_message(role, text)
     if tools_enabled and role == "assistant":
         tool_calls = normalize_tool_calls(message.get("tool_calls")) or parse_tool_calls_text(text)
@@ -361,11 +393,6 @@ def build_qoder_messages(template_messages: list[dict[str, Any]], incoming: list
 def build_qoder_body(req: dict[str, Any], sess: SessionContext, catalog: ModelCatalog | None = None) -> tuple[dict[str, Any], str, str, bool]:
     """Build the Qoder CN agent-chat request body from an OpenAI request."""
     requested_model = str(req.get("model") or "").strip()
-    if find_image_parts(req.get("messages")):
-        raise UnsupportedInput(
-            "image input is not supported: the upstream requires uploading images "
-            "first, which this gateway does not implement. Send text only."
-        )
     model_info = catalog.resolve(requested_model) if catalog else None
     if not requested_model and catalog:
         model_info = catalog.default()
