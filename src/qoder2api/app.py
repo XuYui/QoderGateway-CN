@@ -600,6 +600,24 @@ def _responses_text(content: Any) -> str:
             parts.append(part["text"])
     return "\n\n".join(p for p in parts if p)
 
+def _responses_content(content: Any) -> Any:
+    """保留图片片段：Responses 用 input_image，chat 侧用 image_url。"""
+    if not isinstance(content, list):
+        return content
+    converted = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in {"input_image", "image_url"}:
+            url = part.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if not isinstance(url, str) and isinstance(part.get("url"), str):
+                url = part["url"]
+            if isinstance(url, str) and url:
+                converted.append({"type": "image_url", "image_url": {"url": url}})
+            continue
+        converted.append(part)
+    return converted
+
 
 def responses_to_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
     """把 Responses 请求翻译成内部的 chat 请求。"""
@@ -622,9 +640,10 @@ def responses_to_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
                     "content": _responses_text(item.get("output")),
                 })
                 continue
-            text = _responses_text(item.get("content"))
-            if text:
-                messages.append({"role": item.get("role") or "user", "content": text})
+            content = item.get("content")
+            text = _responses_text(content)
+            if text or isinstance(content, list):
+                messages.append({"role": item.get("role") or "user", "content": _responses_content(content)})
 
     req: dict[str, Any] = {
         "model": payload.get("model", "lite"),
