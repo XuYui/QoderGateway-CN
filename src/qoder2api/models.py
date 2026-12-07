@@ -19,6 +19,51 @@ MODEL_MAX_STALE = 3600
 
 logger = logging.getLogger(__name__)
 
+# 上游思考强度档位，顺序即客户端下拉框的展示顺序
+EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+_EFFORT_ALIASES = {"disabled": "none", "off": "none"}
+
+
+def normalize_effort(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    name = _EFFORT_ALIASES.get(value.strip().lower(), value.strip().lower())
+    return name if name in EFFORT_LEVELS else None
+
+
+def _parse_thinking(raw: dict[str, Any]) -> tuple[tuple[str, ...], str | None, bool]:
+    """从 thinking_config 解析可用档位、默认档位、是否可关闭思考。"""
+    config = raw.get("thinking_config")
+    if not isinstance(config, dict):
+        config = raw.get("thinkingConfig")
+    supports_disabled = False
+    efforts: list[str] = []
+    default_effort: str | None = None
+
+    if isinstance(config, dict):
+        disabled = config.get("disabled")
+        supports_disabled = disabled is not None and disabled is not False
+        enabled = config.get("enabled")
+        if isinstance(enabled, dict) and isinstance(enabled.get("efforts"), dict):
+            for name, meta in enabled["efforts"].items():
+                effort = normalize_effort(name)
+                if effort is None or effort in efforts:
+                    continue
+                efforts.append(effort)
+                if isinstance(meta, dict) and (meta.get("is_default") is True or meta.get("isDefault") is True):
+                    default_effort = effort
+
+    if not efforts and isinstance(raw.get("efforts"), (list, tuple)):
+        efforts = [e for e in (normalize_effort(name) for name in raw["efforts"]) if e]
+
+    if supports_disabled and "none" not in efforts:
+        efforts.append("none")
+
+    ordered = tuple(level for level in EFFORT_LEVELS if level in efforts)
+    if default_effort not in ordered:
+        default_effort = None
+    return ordered, default_effort, supports_disabled
+
 
 @dataclass(frozen=True)
 class ModelInfo:
@@ -29,6 +74,9 @@ class ModelInfo:
     is_vl: bool = False
     is_reasoning: bool = True
     max_input_tokens: int = 180000
+    efforts: tuple[str, ...] = ()
+    default_effort: str | None = None
+    supports_disabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,7 +106,16 @@ class ModelCatalog:
         return {
             "object": "list",
             "data": [
-                {"id": model.id, "object": "model", "created": 0, "owned_by": "qoder"}
+                {
+                    "id": model.id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "qoder",
+                    "reasoning": model.is_reasoning,
+                    "efforts": list(model.efforts),
+                    "default_effort": model.default_effort,
+                    "supports_disabled": model.supports_disabled,
+                }
                 for model in self.models
             ],
         }
@@ -115,7 +172,7 @@ def parse_model_catalog(payload: Any) -> ModelCatalog | None:
         if not key or not display_name or key in seen:
             continue
         seen.add(key)
-        efforts = raw.get("efforts")
+        efforts, default_effort, supports_disabled = _parse_thinking(raw)
         is_reasoning = raw.get("is_reasoning")
         if is_reasoning is None:
             for field in ("reasoning", "supports_reasoning", "is_reasoning_model"):
@@ -123,7 +180,7 @@ def parse_model_catalog(payload: Any) -> ModelCatalog | None:
                     is_reasoning = raw[field]
                     break
         if is_reasoning is None:
-            is_reasoning = bool(efforts) if isinstance(efforts, (list, tuple)) else True
+            is_reasoning = bool(efforts)
         models.append(
             ModelInfo(
                 id=display_name,
@@ -133,6 +190,9 @@ def parse_model_catalog(payload: Any) -> ModelCatalog | None:
                 is_vl=_as_bool(raw.get("is_vl"), _as_bool(raw.get("is_vl_model"))),
                 is_reasoning=_as_bool(is_reasoning, True),
                 max_input_tokens=_as_int(raw.get("max_input_tokens"), 180000),
+                efforts=efforts,
+                default_effort=default_effort,
+                supports_disabled=supports_disabled,
             )
         )
     return ModelCatalog(tuple(models), dynamic=True) if models else None

@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .auth import SessionContext, create_session, load_local_session
-from .bridge import complete_openai_response, stream_openai_response
+from .bridge import UnsupportedEffort, complete_openai_response, stream_openai_response
 from .config import load_config, save_config
 from .database import get_db
 from .env import env_bool
@@ -471,6 +471,9 @@ async def chat_completions(payload: dict[str, Any], authorization: str | None = 
                 resp = await complete_openai_response(payload, sess, catalog)
                 add_log("Completion request finished successfully.")
                 return resp
+        except UnsupportedEffort as exc:
+            add_log(f"Rejected request: {exc}", "WARNING")
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             current_uid = sess.identity.uid if 'sess' in locals() else "unknown"
             if is_account_error(exc) and not is_quota_error(exc) and not renewed:

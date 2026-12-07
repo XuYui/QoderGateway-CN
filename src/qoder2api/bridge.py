@@ -12,8 +12,31 @@ import httpx
 from . import encoding
 from .auth import SessionContext, bearer_headers
 from .env import httpx_client_kwargs
-from .models import ModelCatalog
+from .models import EFFORT_LEVELS, ModelCatalog, ModelInfo, normalize_effort
 from .usage import record_usage
+
+
+class UnsupportedEffort(ValueError):
+    """客户端请求的思考强度不在该模型支持的档位里。"""
+
+
+def resolve_effort(req: dict[str, Any], model_info: ModelInfo | None) -> str | None:
+    raw = req.get("reasoning_effort")
+    if raw is None and isinstance(req.get("reasoning"), dict):
+        raw = req["reasoning"].get("effort")
+    if raw is None:
+        return None
+    effort = normalize_effort(raw)
+    if effort is None:
+        raise UnsupportedEffort(
+            f"invalid reasoning_effort {raw!r}; expected one of {list(EFFORT_LEVELS)}"
+        )
+    if model_info is None or not model_info.efforts or effort in model_info.efforts:
+        return effort
+    raise UnsupportedEffort(
+        f"model {model_info.id} does not support reasoning_effort {effort!r}; "
+        f"supported: {list(model_info.efforts)}"
+    )
 
 
 QODER_CHAT_URL = "https://gateway.qoder.com.cn/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
@@ -272,6 +295,11 @@ def build_qoder_body(req: dict[str, Any], sess: SessionContext, catalog: ModelCa
     body["model_config"]["max_input_tokens"] = model_info.max_input_tokens if model_info else 180000
     body["chat_context"]["extra"]["modelConfig"]["key"] = routing_key
     body["chat_context"]["extra"]["modelConfig"]["is_reasoning"] = model_info.is_reasoning if model_info else True
+    effort = resolve_effort(req, model_info)
+    if effort is not None:
+        body["parameters"]["reasoning_effort"] = effort
+        body["model_config"]["is_reasoning"] = effort != "none"
+        body["chat_context"]["extra"]["modelConfig"]["is_reasoning"] = effort != "none"
     body["messages"] = build_qoder_messages(body["messages"], messages, prompt, tools_enabled)
     if tools_enabled:
         body["tools"] = copy.deepcopy(req["tools"])
