@@ -20,6 +20,76 @@ class UnsupportedEffort(ValueError):
     """客户端请求的思考强度不在该模型支持的档位里。"""
 
 
+def normalize_stop(req: dict[str, Any]) -> list[str]:
+    raw = req.get("stop")
+    if isinstance(raw, str):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, str) and item]
+    return []
+
+
+def requested_max_tokens(req: dict[str, Any]) -> int | None:
+    for key in ("max_completion_tokens", "max_tokens"):
+        value = req.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
+def cut_at_stop(text: str, stops: list[str]) -> tuple[str, bool]:
+    """按 stop 序列截断，返回 (截断后的文本, 是否命中)。"""
+    if not stops or not text:
+        return text, False
+    index = min((text.find(stop) for stop in stops if stop and stop in text), default=-1)
+    if index < 0:
+        return text, False
+    return text[:index], True
+
+
+def fit_to_budget(text: str, remaining: int) -> str:
+    """按比例截出一段，使其估算 token 不超过 remaining。"""
+    if remaining <= 0:
+        return ""
+    cost = estimate_tokens(text)
+    if cost <= remaining:
+        return text
+    return text[: max(1, int(len(text) * remaining / cost))]
+
+
+class StopTrimmer:
+    """流式按 stop 截断：保留尾部缓冲，避免 stop 序列跨帧漏判。"""
+
+    def __init__(self, stops: list[str]) -> None:
+        self.stops = stops
+        self.hold = max((len(stop) for stop in stops), default=0) - 1
+        self.buffer = ""
+        self.hit = False
+
+    def feed(self, text: str) -> str:
+        if not self.stops:
+            return text
+        if self.hit:
+            return ""
+        self.buffer += text
+        cut, hit = cut_at_stop(self.buffer, self.stops)
+        if hit:
+            self.hit = True
+            self.buffer = ""
+            return cut
+        if self.hold <= 0:
+            emit, self.buffer = self.buffer, ""
+            return emit
+        if len(self.buffer) > self.hold:
+            emit, self.buffer = self.buffer[: -self.hold], self.buffer[-self.hold:]
+            return emit
+        return ""
+
+    def flush(self) -> str:
+        emit, self.buffer = self.buffer, ""
+        return "" if self.hit else emit
+
+
 def resolve_effort(req: dict[str, Any], model_info: ModelInfo | None) -> str | None:
     raw = req.get("reasoning_effort")
     if raw is None and isinstance(req.get("reasoning"), dict):
@@ -300,6 +370,14 @@ def build_qoder_body(req: dict[str, Any], sess: SessionContext, catalog: ModelCa
         body["parameters"]["reasoning_effort"] = effort
         body["model_config"]["is_reasoning"] = effort != "none"
         body["chat_context"]["extra"]["modelConfig"]["is_reasoning"] = effort != "none"
+    # 上游只认这几个采样参数；max_tokens / stop 上游会忽略，由网关侧自行执行
+    for name in ("temperature", "top_p", "top_k"):
+        value = req.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            body["parameters"][name] = value
+    budget = requested_max_tokens(req)
+    if budget is not None:
+        body["parameters"]["max_tokens"] = budget
     body["messages"] = build_qoder_messages(body["messages"], messages, prompt, tools_enabled)
     if tools_enabled:
         body["tools"] = copy.deepcopy(req["tools"])
@@ -322,6 +400,7 @@ class BridgeDelta:
     reasoning: str = ""
     tool_calls: list[dict[str, Any]] | None = None
     usage: dict[str, Any] | None = None
+    finish_reason: str = ""
 
     @property
     def is_empty(self) -> bool:
@@ -426,6 +505,7 @@ def extract_delta(data_line: str) -> BridgeDelta:
     role = ""
     content = ""
     reasoning = ""
+    finish_reason = ""
     tool_calls: list[dict[str, Any]] | None = None
 
     candidates: list[dict[str, Any]] = []
@@ -443,6 +523,8 @@ def extract_delta(data_line: str) -> BridgeDelta:
         for choice in payload.get("choices") or []:
             if not isinstance(choice, dict):
                 continue
+            if isinstance(choice.get("finish_reason"), str) and choice["finish_reason"]:
+                finish_reason = choice["finish_reason"]
             raw_delta = choice.get("delta")
             if not isinstance(raw_delta, dict):
                 continue
@@ -454,7 +536,7 @@ def extract_delta(data_line: str) -> BridgeDelta:
             if isinstance(raw_delta.get("tool_calls"), list) and raw_delta["tool_calls"]:
                 tool_calls = raw_delta["tool_calls"]
 
-    return BridgeDelta(role, content, reasoning or _deep_reasoning(obj), tool_calls, find_usage(obj))
+    return BridgeDelta(role, content, reasoning or _deep_reasoning(obj), tool_calls, find_usage(obj), finish_reason)
 
 
 def estimate_tokens(text: str) -> int:
@@ -565,16 +647,41 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
     usage: dict[str, Any] | None = None
     completion_parts: list[str] = []
     reasoning_parts: list[str] = []
+    upstream_finish = ""
+    budget = requested_max_tokens(req)
+    used_tokens = 0
+    budget_hit = False
+    trimmer = StopTrimmer(normalize_stop(req))
 
     def event(payload: dict[str, Any]) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+    def spend(text: str) -> str:
+        """扣减正文预算，返回还能发出的部分。"""
+        nonlocal used_tokens, budget_hit
+        if budget is None:
+            return text
+        if budget_hit:
+            return ""
+        piece = fit_to_budget(text, budget - used_tokens)
+        used_tokens += estimate_tokens(piece)
+        if used_tokens >= budget:
+            budget_hit = True
+        return piece
+
+    def emit_text(text: str) -> str:
+        if budget_hit or trimmer.hit:
+            return ""
+        return spend(trimmer.feed(text))
 
     async for line in qoder_stream_lines(sess, body, routing_key):
         if not line.startswith("data:"):
             continue
         delta = extract_delta(line[5:].strip())
-        if delta.is_empty:
+        if delta.is_empty and not delta.finish_reason:
             continue
+        if delta.finish_reason:
+            upstream_finish = delta.finish_reason
         if delta.role:
             pending_role = delta.role
         if delta.usage:
@@ -603,8 +710,11 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
         if not delta.content:
             continue
         if not tools_enabled or streaming_text:
-            completion_parts.append(delta.content)
-            out_delta = {"content": delta.content}
+            piece = emit_text(delta.content)
+            if not piece:
+                continue
+            completion_parts.append(piece)
+            out_delta = {"content": piece}
             if not emitted:
                 out_delta["role"] = pending_role
             emitted = True
@@ -616,12 +726,15 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
         if "Tool calls:".startswith(candidate) or candidate.startswith("Tool calls:"):
             continue
         streaming_text = True
-        completion_parts.append(pending)
-        out_delta = {"content": pending}
+        piece = emit_text(pending)
+        pending = ""
+        if not piece:
+            continue
+        completion_parts.append(piece)
+        out_delta = {"content": piece}
         if not emitted:
             out_delta["role"] = pending_role
         emitted = True
-        pending = ""
         yield event(make_chunk(chunk_id, created, model, out_delta))
 
     parsed_calls = parse_tool_calls_text(pending) if tools_enabled else None
@@ -634,10 +747,26 @@ async def stream_openai_response(req: dict[str, Any], sess: SessionContext, cata
         tool_calls.append(indexed)
         yield event(make_chunk(chunk_id, created, model, {"tool_calls": indexed, "role": pending_role} if not emitted else {"tool_calls": indexed}))
     elif pending:
-        completion_parts.append(pending)
-        yield event(make_chunk(chunk_id, created, model, {"content": pending, "role": pending_role} if not emitted else {"content": pending}))
+        piece = emit_text(pending)
+        if piece:
+            completion_parts.append(piece)
+            yield event(make_chunk(chunk_id, created, model, {"content": piece, "role": pending_role} if not emitted else {"content": piece}))
 
-    finish_reason = "tool_calls" if tool_calls.calls else "stop"
+    tail = trimmer.flush()
+    if tail and not budget_hit and not trimmer.hit:
+        piece = spend(tail)
+        if piece:
+            completion_parts.append(piece)
+            yield event(make_chunk(chunk_id, created, model, {"content": piece, "role": pending_role} if not emitted else {"content": piece}))
+
+    if tool_calls.calls:
+        finish_reason = "tool_calls"
+    elif budget_hit:
+        finish_reason = "length"
+    elif trimmer.hit:
+        finish_reason = "stop"
+    else:
+        finish_reason = upstream_finish or "stop"
     yield event(make_chunk(chunk_id, created, model, {}, finish_reason))
 
     final_usage = usage or estimate_usage(req, "".join(completion_parts), "".join(reasoning_parts))
@@ -663,10 +792,13 @@ async def complete_openai_response(req: dict[str, Any], sess: SessionContext, ca
     tool_calls = ToolCallAccumulator()
     reasoning_parts: list[str] = []
     usage: dict[str, Any] | None = None
+    upstream_finish = ""
     async for line in qoder_stream_lines(sess, body, routing_key):
         if not line.startswith("data:"):
             continue
         delta = extract_delta(line[5:].strip())
+        if delta.finish_reason:
+            upstream_finish = delta.finish_reason
         if delta.usage:
             usage = delta.usage
         if delta.reasoning:
@@ -678,6 +810,20 @@ async def complete_openai_response(req: dict[str, Any], sess: SessionContext, ca
     content = "".join(full)
     reasoning_text = "".join(reasoning_parts)
     fallback_tool_calls = None if tool_calls.calls or not tools_enabled else parse_tool_calls_text(content)
+
+    stops = normalize_stop(req)
+    budget = requested_max_tokens(req)
+    budget_hit = False
+    if budget is not None:
+        # 只约束正文：思考过程单独走 reasoning_content，若计入预算，
+        # 推理型上游很容易把预算吃光、返回空答案。
+        content = fit_to_budget(content, budget)
+        if estimate_tokens(content) >= budget:
+            budget_hit = True
+    stop_hit = False
+    if not budget_hit:
+        content, stop_hit = cut_at_stop(content, stops)
+
     message: dict[str, Any] = {"role": "assistant"}
     if fallback_tool_calls:
         message["content"] = None
@@ -690,6 +836,16 @@ async def complete_openai_response(req: dict[str, Any], sess: SessionContext, ca
         message["tool_calls"] = tool_calls.snapshot()
     if reasoning_text:
         message["reasoning_content"] = reasoning_text
+
+    if tool_calls.calls or fallback_tool_calls:
+        finish_reason = "tool_calls"
+    elif budget_hit:
+        finish_reason = "length"
+    elif stop_hit:
+        finish_reason = "stop"
+    else:
+        finish_reason = upstream_finish or "stop"
+
     final_usage = usage or estimate_usage(req, content, reasoning_text)
     record_usage(model, getattr(getattr(sess, "identity", None), "uid", None), final_usage)
     return {
@@ -697,6 +853,6 @@ async def complete_openai_response(req: dict[str, Any], sess: SessionContext, ca
         "object": "chat.completion",
         "created": created,
         "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls.calls or fallback_tool_calls else "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
         "usage": final_usage,
     }

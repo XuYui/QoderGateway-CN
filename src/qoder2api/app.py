@@ -6,9 +6,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Header, Depends
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Header, Depends, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import SessionContext, create_session, load_local_session
 from .bridge import UnsupportedEffort, complete_openai_response, stream_openai_response
@@ -44,6 +46,67 @@ DOCS_HTML = Path(BASE_DIR) / "static" / "docs.html"
 
 app = FastAPI(title="qoder2api-python")
 app.mount("/assets", StaticFiles(directory=os.path.join(BASE_DIR, "static", "assets")), name="assets")
+
+# 浏览器端客户端直连需要 CORS；用环境变量收紧，默认放开
+_cors_origins = [o.strip() for o in os.getenv("QODER_CORS_ORIGINS", "*").split(",") if o.strip()] or ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["*"],
+)
+
+# OpenAI 的错误信封是 {"error": {...}}，FastAPI 默认给 {"detail": ...}，
+# 客户端拿不到 type/code 就没法决定重试还是降级。只对 /v1/ 生效，控制台仍用 detail。
+_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "invalid_request_error",
+    403: "permission_error",
+    404: "invalid_request_error",
+    409: "invalid_request_error",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+}
+_ERROR_CODES = {401: "invalid_api_key", 404: "not_found", 429: "rate_limit_exceeded"}
+
+
+def _openai_error(status_code: int, message: str) -> dict[str, Any]:
+    return {
+        "error": {
+            "message": message,
+            "type": _ERROR_TYPES.get(status_code, "server_error" if status_code >= 500 else "invalid_request_error"),
+            "param": None,
+            "code": _ERROR_CODES.get(status_code),
+        }
+    }
+
+
+def _is_openai_route(request: Request) -> bool:
+    return request.url.path.startswith("/v1/")
+
+
+@app.exception_handler(HTTPException)
+async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    if _is_openai_route(request):
+        return JSONResponse(status_code=exc.status_code, content=_openai_error(exc.status_code, str(exc.detail)))
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if _is_openai_route(request):
+        return JSONResponse(status_code=400, content=_openai_error(400, f"invalid request body: {exc.errors()}"))
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    add_log(f"Unhandled error on {request.url.path}: {exc}", "ERROR")
+    if _is_openai_route(request):
+        return JSONResponse(status_code=500, content=_openai_error(500, "internal server error"))
+    return JSONResponse(status_code=500, content={"detail": "internal server error"})
+
 
 _session: SessionContext | None = None
 _local_auth_error: str | None = None
