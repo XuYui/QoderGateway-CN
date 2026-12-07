@@ -24,6 +24,22 @@ class UnsupportedEffort(RequestRejected):
     """客户端请求的思考强度不在该模型支持的档位里。"""
 
 
+class UpstreamRateLimited(RuntimeError):
+    """上游返回 429，携带建议的退避秒数。"""
+
+    def __init__(self, message: str, retry_after: int = 30) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(value: Any, default: int = 30) -> int:
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return seconds if seconds > 0 else default
+
+
 def normalize_stop(req: dict[str, Any]) -> list[str]:
     raw = req.get("stop")
     if isinstance(raw, str):
@@ -667,7 +683,10 @@ def _raise_if_error_frame(line: str) -> None:
         return
     status = obj.get("statusCodeValue")
     if isinstance(status, int) and status >= 400:
-        raise RuntimeError(f"HTTP {status} {obj.get('body', '')}")
+        message = f"HTTP {status} {obj.get('body', '')}"
+        if status == 429:
+            raise UpstreamRateLimited(message, _retry_after_seconds(obj.get("retryAfter")))
+        raise RuntimeError(message)
 
 
 async def qoder_stream_lines(sess: SessionContext, body: dict[str, Any], model: str) -> AsyncIterator[str]:
@@ -684,7 +703,10 @@ async def qoder_stream_lines(sess: SessionContext, body: dict[str, Any], model: 
         async with client.stream("POST", QODER_CHAT_URL_NEW, content=body_text, headers=headers) as response:
             if response.status_code != 200:
                 text = await response.aread()
-                raise RuntimeError(f"HTTP {response.status_code} {text.decode(errors='replace')}")
+                message = f"HTTP {response.status_code} {text.decode(errors='replace')}"
+                if response.status_code == 429:
+                    raise UpstreamRateLimited(message, _retry_after_seconds(response.headers.get("retry-after")))
+                raise RuntimeError(message)
             async for line in response.aiter_lines():
                 if line:
                     _raise_if_error_frame(line)
